@@ -6,7 +6,7 @@ const SCHEMA = {
   Cuentas:       ['owner','id','parent_id','nombre','tipo','moneda','icono','saldo_inicial','orden','oculta','establecimiento_id','fecha_creacion','archivada'],
   Categorias:    ['owner','id','nombre','color','icono','tipo','orden'],
   Establecimientos:['owner','id','nombre','web'],
-  Transacciones: ['owner','id','fecha','tipo','importe','moneda','importe_en_defecto','cuenta_id','subcuenta_id','cuenta_destino_id','subcuenta_destino_id','importe_destino','ratio_conversion','reparto_destino','categoria_id','descripcion','estado','recurrente_id','fecha_pago','conciliada_con','notas','fecha_creacion','ultima_edicion_por','fecha_ultima_edicion','establecimiento_id','viaje_id'],
+  Transacciones: ['owner','id','fecha','tipo','importe','moneda','importe_en_defecto','cuenta_id','subcuenta_id','cuenta_destino_id','subcuenta_destino_id','importe_destino','ratio_conversion','reparto_destino','reparto_categorias','categoria_id','descripcion','estado','recurrente_id','fecha_pago','conciliada_con','notas','fecha_creacion','ultima_edicion_por','fecha_ultima_edicion','establecimiento_id','viaje_id'],
   Recurrentes:   ['owner','id','plantilla','ultima_generacion','activa','mes_inicio','anio_inicio'],
   Presupuestos:  ['owner','id','anio','mes','categoria_id','importe_esperado'],
   Conciliaciones:['owner','id','fecha','cuenta_id','saldo_sistema','saldo_banco','diferencia','notas'],
@@ -2642,6 +2642,25 @@ function parseRepartoDestino_(raw) {
     .filter(r => r.subcuenta_id && r.importe > 0);
 }
 
+// Reparto por categorías: array de {categoria_id, importe} guardado como JSON
+// en Transacciones.reparto_categorias. Acepta string, array o null; devuelve
+// array filtrando entradas inválidas. Vacío o null = gasto con una sola
+// categoría (campo categoria_id).
+function parseRepartoCategorias_(raw) {
+  if (!raw) return [];
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try { parsed = JSON.parse(raw); } catch (e) { return []; }
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .map(r => ({
+      categoria_id: (r && r.categoria_id) || '',
+      importe: Number(r && r.importe || 0)
+    }))
+    .filter(r => r.categoria_id && r.importe > 0);
+}
+
 function tipoTransferenciaPresupuesto_(cuentasById, cuentaOrigenId, cuentaDestinoId) {
   const origen = cuentasById[String(cuentaOrigenId || '')];
   const destino = cuentasById[String(cuentaDestinoId || '')];
@@ -2690,7 +2709,10 @@ function obtenerTransacciones(filtro) {
   if (filtro.cuenta_id) txs = txs.filter(t => t.cuenta_id === filtro.cuenta_id || t.cuenta_destino_id === filtro.cuenta_id);
   if (filtro.tipo) txs = txs.filter(t => t.tipo === filtro.tipo);
   if (filtro.estado) txs = txs.filter(t => t.estado === filtro.estado);
-  if (filtro.categoria_id) txs = txs.filter(t => t.categoria_id === filtro.categoria_id);
+  if (filtro.categoria_id) txs = txs.filter(t =>
+    t.categoria_id === filtro.categoria_id ||
+    parseRepartoCategorias_(t.reparto_categorias).some(r => r.categoria_id === filtro.categoria_id)
+  );
   if (filtro.desde) txs = txs.filter(t => String(t.fecha) >= filtro.desde);
   if (filtro.hasta) txs = txs.filter(t => String(t.fecha) <= filtro.hasta);
   if (filtro.q) {
@@ -2879,18 +2901,62 @@ function guardarTransaccion(tx) {
     const tipoPresupuesto = tipoTransferenciaPresupuesto_(cuentasById, tx.cuenta_id, tx.cuenta_destino_id);
     validarCategoriasTransferencia_(tipoPresupuesto, tx.categoria_id || '', repartoDestinoNormalizado);
   }
+  // ponytail: gasto multicategoría. El importe de la tx se reparte entre
+  // varias categorías (reparto_categorias). Cuando hay reparto, la tx deja de
+  // tener una categoría única (categoria_id queda vacío) y cada categoría
+  // recibe su parte en los resúmenes y presupuestos. Sólo aplica a gastos y
+  // devoluciones: una devolución revierte un gasto, así que hereda el mismo
+  // reparto de categorías. Los importes del reparto están en la moneda de la
+  // tx; al agregarlos junto a otras categorías se prorratean sobre
+  // importe_en_defecto (igual que el reparto destino de transferencias).
+  let repartoCategoriasJson = '';
+  let repartoCategoriasNormalizado = [];
+  const repartoCategoriasRaw = Array.isArray(tx.reparto_categorias)
+    ? tx.reparto_categorias
+    : (tx.reparto_categorias ? parseRepartoCategorias_(tx.reparto_categorias) : []);
+  if (repartoCategoriasRaw && repartoCategoriasRaw.length) {
+    if (tipo !== 'gasto' && tipo !== 'devolucion') {
+      throw new Error('El reparto por categorías solo aplica a gastos y devoluciones');
+    }
+    const catsReparto = {};
+    leerHoja('Categorias').forEach(c => { catsReparto[c.id] = c; });
+    const vistos = new Set();
+    let suma = 0;
+    repartoCategoriasRaw.forEach(r => {
+      const cid = String(r && r.categoria_id || '').trim();
+      if (!cid) throw new Error('Cada categoría del reparto es obligatoria');
+      const cat = catsReparto[cid];
+      if (!cat) throw new Error('Categoría del reparto no encontrada');
+      if (cat.tipo !== 'gasto') throw new Error('Las categorías del reparto deben ser de tipo gasto');
+      if (vistos.has(cid)) throw new Error('Categoría duplicada en el reparto');
+      const imp = Number(r.importe);
+      if (!(imp > 0)) throw new Error('El importe de cada categoría debe ser > 0');
+      vistos.add(cid);
+      repartoCategoriasNormalizado.push({ categoria_id: cid, importe: imp });
+      suma += imp;
+    });
+    const totalTx = Number(tx.importe);
+    if (Math.abs(suma - totalTx) > 0.01) {
+      throw new Error('La suma del reparto por categorías (' + suma.toFixed(2) + ') no coincide con el importe (' + totalTx.toFixed(2) + ')');
+    }
+    repartoCategoriasJson = JSON.stringify(repartoCategoriasNormalizado);
+  }
   if (tipo === 'devolucion') {
     // ponytail: la categoría de una devolución debe ser de tipo gasto
     // (revierte un gasto previo). Validación inline para evitar el texto
     // "para transferencias de" que mete validarCategoriaPorTipo_ para txs
     // de transferencia.
-    const catsById = {};
-    leerHoja('Categorias').forEach(c => { catsById[c.id] = c; });
-    const idCat = String(tx.categoria_id || '').trim();
-    if (!idCat) throw new Error('Categoría de devolución obligatoria');
-    const cat = catsById[idCat];
-    if (!cat) throw new Error('Categoría de devolución no encontrada');
-    if (cat.tipo !== 'gasto') throw new Error('Categoría de devolución debe ser de tipo gasto');
+    // Con reparto por categorías no hay categoría única: cada categoría del
+    // reparto ya se validó como tipo gasto más arriba.
+    if (!repartoCategoriasNormalizado.length) {
+      const catsById = {};
+      leerHoja('Categorias').forEach(c => { catsById[c.id] = c; });
+      const idCat = String(tx.categoria_id || '').trim();
+      if (!idCat) throw new Error('Categoría de devolución obligatoria');
+      const cat = catsById[idCat];
+      if (!cat) throw new Error('Categoría de devolución no encontrada');
+      if (cat.tipo !== 'gasto') throw new Error('Categoría de devolución debe ser de tipo gasto');
+    }
   }
   const recExistenteId = existente ? (existente.recurrente_id || '') : '';
   const fila = {
@@ -2907,7 +2973,10 @@ function guardarTransaccion(tx) {
     importe_destino: tx.importe_destino ? Number(tx.importe_destino) : '',
     ratio_conversion: tx.ratio_conversion ? Number(tx.ratio_conversion) : '',
     reparto_destino: repartoDestinoJson,
-    categoria_id: tx.categoria_id || '',
+    reparto_categorias: repartoCategoriasJson,
+    // ponytail: con reparto por categorías no hay categoría única: se guarda
+    // vacía y el reparto es la fuente de verdad (evita doble conteo).
+    categoria_id: repartoCategoriasJson ? '' : (tx.categoria_id || ''),
     establecimiento_id: establecimiento_id,
     descripcion: String(tx.descripcion || '').trim(),
     estado: tx.estado || 'pendiente',
@@ -3009,6 +3078,9 @@ function actualizarPlantillaRecurrente_(owner, recurrenteId, tx, filaTx) {
   const nuevoReparto = Array.isArray(tx.reparto_destino)
     ? JSON.stringify(tx.reparto_destino)
     : (tx.reparto_destino || '');
+  const nuevoRepartoCats = Array.isArray(tx.reparto_categorias)
+    ? JSON.stringify(tx.reparto_categorias)
+    : (tx.reparto_categorias || '');
   const upd = {
     tipo: filaTx.tipo,
     importe: Number(filaTx.importe),
@@ -3019,6 +3091,7 @@ function actualizarPlantillaRecurrente_(owner, recurrenteId, tx, filaTx) {
     importe_destino: filaTx.importe_destino || '',
     ratio_conversion: filaTx.ratio_conversion || '',
     reparto_destino: nuevoReparto,
+    reparto_categorias: nuevoRepartoCats,
     categoria_id: filaTx.categoria_id || '',
     establecimiento_id: filaTx.establecimiento_id || '',
     descripcion: filaTx.descripcion || plantilla.descripcion || '',
@@ -3112,6 +3185,12 @@ function guardarTransaccionesLote(ids, cambios) {
         if (existente.tipo === 'transferencia' && reparto.length) {
           throw new Error('Transferencia con reparto: edita su categoría individualmente');
         }
+        // ponytail: un gasto multicategoría reparte su importe entre varias
+        // categorías; aplicar una categoría única desde el lote lo dejaría
+        // incoherente, así que se edita individualmente.
+        if (parseRepartoCategorias_(existente.reparto_categorias).length) {
+          throw new Error('Transacción con reparto por categorías: edita sus categorías individualmente');
+        }
         const esperado = existente.tipo === 'devolucion' ? 'gasto' : existente.tipo;
         if (c.categoria_id && existente.tipo !== 'transferencia' && catsById[c.categoria_id].tipo !== esperado) {
           throw new Error('La categoría debe ser de tipo ' + esperado);
@@ -3177,7 +3256,21 @@ function validarPlantillaRecurrente_(owner, plantilla) {
     if (p.tipo === 'devolucion') {
       const catsById = {};
       leerHoja('Categorias').forEach(c => { catsById[c.id] = c; });
-      validarCategoriaPorTipo_(catsById, p.categoria_id || '', 'gasto', 'Categoría de devolución');
+      // ponytail: con reparto por categorías la plantilla no tiene categoría
+      // única: se validan las categorías del reparto (todas de tipo gasto).
+      const repartoCats = parseRepartoCategorias_(p.reparto_categorias);
+      if (repartoCats.length) {
+        let suma = 0;
+        repartoCats.forEach(r => {
+          validarCategoriaPorTipo_(catsById, r.categoria_id, 'gasto', 'Categoría del reparto');
+          suma += Number(r.importe || 0);
+        });
+        if (Math.abs(suma - Number(p.importe || 0)) > 0.01) {
+          throw new Error('La suma del reparto por categorías no coincide con el importe');
+        }
+      } else {
+        validarCategoriaPorTipo_(catsById, p.categoria_id || '', 'gasto', 'Categoría de devolución');
+      }
     }
     return p;
   }
@@ -3320,7 +3413,9 @@ function upsertRecurrenteBase_(owner, tx) {
     importe_destino: tx.importe_destino ? Number(tx.importe_destino) : '',
     ratio_conversion: tx.ratio_conversion ? Number(tx.ratio_conversion) : '',
     reparto_destino: Array.isArray(tx.reparto_destino) ? JSON.stringify(tx.reparto_destino) : (tx.reparto_destino || ''),
-    categoria_id: tx.categoria_id || '', establecimiento_id: tx.establecimiento_id || '', descripcion: tx.descripcion || '',
+    reparto_categorias: Array.isArray(tx.reparto_categorias) ? JSON.stringify(tx.reparto_categorias) : (tx.reparto_categorias || ''),
+    // con reparto por categorías no hay categoría única en la plantilla
+    categoria_id: parseRepartoCategorias_(tx.reparto_categorias).length ? '' : (tx.categoria_id || ''), establecimiento_id: tx.establecimiento_id || '', descripcion: tx.descripcion || '',
     periodo_meses: Number(tx.recurrente_periodo_meses || 1), dia_mes: tx.recurrente_dia || Number(String(tx.fecha).slice(8, 10)),
     inicio: fechaIso, fin: tx.recurrente_fin || ''
   };
@@ -3406,7 +3501,10 @@ function generarRecurrentesPendientes_(owner, fechaCorte) {
             importe_destino: p.importe_destino || '',
             ratio_conversion: p.ratio_conversion || '',
             reparto_destino: p.reparto_destino || '',
-            categoria_id: p.categoria_id || '',
+            reparto_categorias: p.reparto_categorias || '',
+            // ponytail: con reparto por categorías no hay categoría única
+            // (si no, la tx contaría el importe dos veces al agregar).
+            categoria_id: parseRepartoCategorias_(p.reparto_categorias).length ? '' : (p.categoria_id || ''),
             establecimiento_id: p.tipo === 'transferencia' ? '' : (p.establecimiento_id || ''),
             descripcion: p.descripcion || '',
             estado: 'pendiente', recurrente_id: r.id, fecha_pago: '', conciliada_con: '', notas: '',
@@ -3800,6 +3898,29 @@ function obtenerCategoriasResumen(anio, mes) {
       });
     }
   });
+  // Gastos multicategoría: el importe de la tx se reparte entre varias
+  // categorías (reparto_categorias) y cada categoría recibe su parte.
+  // Los importes del reparto están en la moneda de la tx, así que se
+  // prorratean sobre importe_en_defecto (igual que el reparto destino) para
+  // poder sumarlos junto a gastos en la moneda por defecto. La devolución
+  // resta, igual que en el camino de categoría única.
+  const porCatSplit = {};
+  txs.forEach(t => {
+    if (t.tipo !== 'gasto' && t.tipo !== 'devolucion') return;
+    const f = new Date(t.fecha);
+    if (f.getFullYear() !== Number(a) || (f.getMonth() + 1) !== Number(m)) return;
+    const rep = parseRepartoCategorias_(t.reparto_categorias);
+    if (!rep.length) return;
+    const totalRep = rep.reduce((s, x) => s + Number(x.importe || 0), 0);
+    if (!(totalRep > 0)) return;
+    const signo = t.tipo === 'devolucion' ? -1 : 1;
+    rep.forEach(r => {
+      const frac = Number(r.importe || 0) / totalRep;
+      const imp = impDef(t) * frac * signo;
+      if (!imp) return;
+      porCatSplit[r.categoria_id] = (porCatSplit[r.categoria_id] || 0) + imp;
+    });
+  });
   return cats.map(c => {
     const esperado = ps.filter(p => p.categoria_id === c.id).reduce((s, p) => s + Number(p.importe_esperado || 0), 0);
     // ponytail: devoluciones (importe positivo) restan del real de su categoría
@@ -3807,13 +3928,16 @@ function obtenerCategoriasResumen(anio, mes) {
     // filtro por categoria_id y mes.
     const real = txs.filter(t => {
       if (t.tipo === 'transferencia') return false; // transferencias se cuentan por porCatRep
+      // los gastos multicategoría se cuentan por porCatSplit (cada categoría
+      // sólo con su parte), no por el campo categoria_id.
+      if (parseRepartoCategorias_(t.reparto_categorias).length) return false;
       if (t.categoria_id !== c.id) return false;
       const f = new Date(t.fecha);
       return f.getFullYear() === Number(a) && (f.getMonth() + 1) === Number(m);
     }).reduce((s, t) => {
       const imp = impDef(t);
       return s + (t.tipo === 'devolucion' ? -imp : imp);
-    }, 0) + (porCatRep[c.id] || 0);
+    }, 0) + (porCatRep[c.id] || 0) + (porCatSplit[c.id] || 0);
     return { id: c.id, nombre: c.nombre, color: c.color, tipo: c.tipo, esperado, real, diferencia: real - esperado };
   });
 }
@@ -4584,6 +4708,61 @@ function __selfTestBody_(owner) {
   eliminarTransaccion(txCatSplit.id);
   eliminarCategoria(catAId);
   eliminarCategoria(catBId);
+
+  // Gasto multicategoría: el importe se reparte entre varias categorías y
+  // cada una recibe sólo su parte (no el total). La suma del reparto debe
+  // coincidir con el importe y las categorías deben ser de tipo gasto.
+  const catMultAName = 'self-mult-a-' + Utilities.getUuid().slice(0, 8);
+  const catMultBName = 'self-mult-b-' + Utilities.getUuid().slice(0, 8);
+  const catMultAId = guardarCategoria({ nombre: catMultAName, color: '#000000', icono: 'tag', tipo: 'gasto' }).find(c => c.nombre === catMultAName).id;
+  const catMultBId = guardarCategoria({ nombre: catMultBName, color: '#000000', icono: 'tag', tipo: 'gasto' }).find(c => c.nombre === catMultBName).id;
+  const realMultAAAntes = obtenerCategoriasResumen().find(c => c.id === catMultAId).real;
+  const realMultBAntes = obtenerCategoriasResumen().find(c => c.id === catMultBId).real;
+  const txMult = guardarTransaccion({
+    tipo: 'gasto', importe: 90,
+    cuenta_id: cuentas[0].id,
+    reparto_categorias: [
+      { categoria_id: catMultAId, importe: 60 },
+      { categoria_id: catMultBId, importe: 30 }
+    ],
+    descripcion: 'self-mult-categoria', fecha: isoHoy_()
+  });
+  if (txMult.categoria_id) throw new Error('El gasto multicategoría conservó una categoría única');
+  if (!parseRepartoCategorias_(txMult.reparto_categorias).length) throw new Error('No se guardó el reparto por categorías');
+  const realMultADespues = obtenerCategoriasResumen().find(c => c.id === catMultAId).real;
+  const realMultBDespues = obtenerCategoriasResumen().find(c => c.id === catMultBId).real;
+  if (realMultADespues !== realMultAAAntes + 60) throw new Error('Reparto no atribuyó 60 a catMultA: ' + realMultADespues);
+  if (realMultBDespues !== realMultBAntes + 30) throw new Error('Reparto no atribuyó 30 a catMultB: ' + realMultBDespues);
+  // La suma del reparto debe coincidir con el importe.
+  let fallidoMult = null;
+  try {
+    guardarTransaccion({
+      tipo: 'gasto', importe: 90, cuenta_id: cuentas[0].id,
+      reparto_categorias: [
+        { categoria_id: catMultAId, importe: 60 },
+        { categoria_id: catMultBId, importe: 20 }
+      ],
+      descripcion: 'self-mult-bad', fecha: isoHoy_()
+    });
+  } catch (e) { fallidoMult = e.message; }
+  if (!fallidoMult || !/suma del reparto por categorías/.test(fallidoMult)) {
+    throw new Error('No se rechazó reparto por categorías con suma incorrecta: ' + fallidoMult);
+  }
+  // Una devolución puede repartir su importe entre categorías de gasto.
+  const txMultDevol = guardarTransaccion({
+    tipo: 'devolucion', importe: 40,
+    cuenta_id: cuentas[0].id,
+    reparto_categorias: [{ categoria_id: catMultAId, importe: 40 }],
+    descripcion: 'self-mult-devolucion', fecha: isoHoy_()
+  });
+  const realMultADespuesDevol = obtenerCategoriasResumen().find(c => c.id === catMultAId).real;
+  if (realMultADespuesDevol !== realMultADespues - 40) {
+    throw new Error('La devolución con reparto no restó en su categoría: ' + realMultADespuesDevol);
+  }
+  eliminarTransaccion(txMultDevol.id);
+  eliminarTransaccion(txMult.id);
+  eliminarCategoria(catMultAId);
+  eliminarCategoria(catMultBId);
 
   // Cleanup
   eliminarTransaccion(txSub.id);
