@@ -1928,7 +1928,7 @@ const API_ACTIONS = new Set([
   'obtenerRecurrentes', 'guardarRecurrente', 'eliminarRecurrente', 'generarRecurrentesPendientes',
   'obtenerPresupuestos', 'guardarPresupuesto', 'eliminarPresupuesto', 'conciliar', 'obtenerConciliaciones', 'editarConciliacion', 'eliminarConciliacion',
   'obtenerResumen', 'obtenerReporteMensual', 'obtenerResumenEstablecimientos', 'obtenerCategoriasResumen', 'guardarTipoCambio', 'eliminarTipoCambio', 'obtenerTiposCambio',
-  'obtenerDivisas', 'guardarDivisa', 'eliminarDivisa', 'setDivisaPorDefecto',
+  'obtenerDivisas', 'obtenerDivisasYTipos', 'guardarDivisa', 'eliminarDivisa', 'setDivisaPorDefecto',
   'obtenerViajes', 'guardarViaje', 'eliminarViaje', 'obtenerDetalleViaje', 'vincularTransaccionesViaje',
   'ejecutarSelfTestAdmin', 'ping', 'configurarSpreadsheetMaestro'
 ]);
@@ -2001,14 +2001,16 @@ function doPost(e) {
   }
 }
 
-function bootstrap() {
+// mesesCliente (opcional): { 'YYYY-MM': hash } calculado por el cliente sobre
+// las transacciones que ya tiene. Si viene, solo se envían los meses que
+// difieren (ver deltaTransacciones_).
+function bootstrap(mesesCliente) {
   const base = bootstrapBase();
   if (!((base.hojas || []).length) || !base.hojaActivaId) {
     base.transacciones = [];
     return base;
   }
-  base.transacciones = obtenerTransacciones({});
-  return base;
+  return Object.assign(base, deltaTransacciones_(obtenerTransacciones({}), mesesCliente));
 }
 
 // Sincronización incremental por data_version. Si el cliente ya tiene la
@@ -2016,17 +2018,92 @@ function bootstrap() {
 // ni calcular saldos); si no, devuelve transacciones y cuentas en una sola
 // llamada (antes eran dos: obtenerTransacciones + obtenerCuentas).
 // soloVerificar = true devuelve únicamente la versión (sin datos).
-function sincronizarEstado(versionCliente, soloVerificar) {
+// mesesCliente: igual que en bootstrap; reduce la respuesta a los meses cambiados.
+function sincronizarEstado(versionCliente, soloVerificar, mesesCliente) {
   const version = getDataVersion_();
   const vCliente = String(versionCliente || '');
   if (vCliente && vCliente === version) return { sin_cambios: true, data_version: version };
   if (soloVerificar) return { sin_cambios: false, data_version: version };
-  return {
+  return Object.assign({
     sin_cambios: false,
     data_version: version,
-    transacciones: obtenerTransacciones({}),
     cuentas: obtenerCuentas()
+  }, deltaTransacciones_(obtenerTransacciones({}), mesesCliente));
+}
+
+// ───────── Sincronización incremental de transacciones ─────────
+// Cliente y servidor calculan el mismo hash por mes (FNV-1a sobre las columnas
+// de SCHEMA.Transacciones, filas ordenadas por id). El frontend tiene una copia
+// exacta de estas funciones (hashMesesTx_ en Index.html): si cambian aquí,
+// hay que cambiarlas allí. Un desajuste de formato solo provoca reenviar el
+// mes (nunca datos incorrectos), así que el protocolo es seguro por diseño.
+function fnv1a_(str, h) {
+  let x = h == null ? 0x811c9dc5 : h;
+  for (let i = 0; i < str.length; i++) {
+    x ^= str.charCodeAt(i);
+    x = Math.imul(x, 0x01000193);
+  }
+  return x >>> 0;
+}
+
+function canonTx_(t) {
+  return SCHEMA.Transacciones.map(c => {
+    const v = t[c];
+    if (v == null) return '';
+    return typeof v === 'object' ? JSON.stringify(v) : String(v);
+  }).join('\u001f');
+}
+
+function hashMesesTx_(txs) {
+  const porMes = {};
+  (txs || []).forEach(t => {
+    const mes = String(t.fecha || '').slice(0, 7);
+    (porMes[mes] = porMes[mes] || []).push(t);
+  });
+  const out = {};
+  Object.keys(porMes).forEach(mes => {
+    const filas = porMes[mes].slice().sort((a, b) => {
+      const ia = String(a.id || ''), ib = String(b.id || '');
+      return ia < ib ? -1 : (ia > ib ? 1 : 0);
+    });
+    let h = 0x811c9dc5;
+    filas.forEach(t => { h = fnv1a_(canonTx_(t) + '\u001e', h); });
+    out[mes] = (h >>> 0).toString(16) + ':' + filas.length;
+  });
+  return out;
+}
+
+// Sin mesesCliente → respuesta completa (contrato previo). Con mesesCliente →
+// { parcial, meses_cambiados, transacciones } donde transacciones son solo las
+// de los meses cambiados (incluye meses borrados, que llegan sin filas).
+function deltaTransacciones_(txs, mesesCliente) {
+  if (!mesesCliente || typeof mesesCliente !== 'object' || Array.isArray(mesesCliente)) {
+    return { transacciones: txs };
+  }
+  const servidor = hashMesesTx_(txs);
+  const cambiados = new Set();
+  Object.keys(servidor).forEach(mes => { if (mesesCliente[mes] !== servidor[mes]) cambiados.add(mes); });
+  Object.keys(mesesCliente).forEach(mes => { if (!(mes in servidor)) cambiados.add(mes); });
+  return {
+    parcial: true,
+    meses_cambiados: Array.from(cambiados),
+    transacciones: txs.filter(t => cambiados.has(String(t.fecha || '').slice(0, 7)))
   };
+}
+
+// Ejecuta fn solo si la huella de sus entradas cambió desde la última vez
+// (CacheService). La huella se recalcula después de fn, así que si fn escribe
+// (y sube data_version) la siguiente request ya encuentra la clave.
+function ejecutarSiCambio_(prefijo, huella, fn) {
+  const clave = () => prefijo + ':' + sheetIdParaCache_() + ':' + fnv1a_(huella()).toString(16);
+  try { if (scriptCache_().get(clave())) return; } catch (e) { /* ignore */ }
+  fn();
+  try { scriptCache_().put(clave(), '1', CACHE_TTL_SCHEMA_SEC); } catch (e) { /* ignore */ }
+}
+
+// Divisas + tipos de cambio en una sola ejecución (antes eran dos llamadas).
+function obtenerDivisasYTipos() {
+  return { divisas: obtenerDivisas(), tiposCambio: obtenerTiposCambio() };
 }
 
 // Bootstrap ligero para carga progresiva en el cliente.
@@ -2067,21 +2144,30 @@ function bootstrapBase() {
 
   _currentSheetId = hojaActivaId;
   migrarEsquemaSiHaceFalta_();
-  // Comprobación barata primero: si Cuentas ya tiene algún owner, la hoja tiene
-  // datos y no hace falta recorrer las ~15 hojas (listarOwnersConDatos_).
-  if (!leerHoja('Cuentas').some(c => String(c.owner || '').trim()) && !listarOwnersConDatos_().length) {
-    sembrar(owner);
-  }
-  normalizarCuentasSinSubcuentas_();
-  normalizarSubcuentasHuerfanas_();
-  // Solo los owners con plantillas activas necesitan generación de recurrentes.
-  const ownersRecurrentes = new Set();
-  leerHoja('Recurrentes').forEach(r => {
-    const o = String(r.owner || '').trim();
-    if (o && r.activa) ownersRecurrentes.add(o);
+  // Siembra y normalizaciones dependen solo de Cuentas/Transacciones, cuyas
+  // escrituras suben data_version: si no cambió desde la última pasada, no
+  // hace falta recorrer todas las transacciones en cada bootstrap.
+  ejecutarSiCambio_('norm', () => getDataVersion_(), () => {
+    // Comprobación barata primero: si Cuentas ya tiene algún owner, la hoja tiene
+    // datos y no hace falta recorrer las ~15 hojas (listarOwnersConDatos_).
+    if (!leerHoja('Cuentas').some(c => String(c.owner || '').trim()) && !listarOwnersConDatos_().length) {
+      sembrar(owner);
+    }
+    normalizarCuentasSinSubcuentas_();
+    normalizarSubcuentasHuerfanas_();
   });
-  ownersRecurrentes.forEach(ownerFila => {
-    generarRecurrentesPendientes_(ownerFila, new Date());
+  // La generación de recurrentes depende además del día y de las plantillas
+  // (cuyas escrituras no suben data_version): entran en la huella.
+  ejecutarSiCambio_('recgen', () => isoHoy_() + '|' + getDataVersion_() + '|' + JSON.stringify(leerHoja('Recurrentes')), () => {
+    // Solo los owners con plantillas activas necesitan generación de recurrentes.
+    const ownersRecurrentes = new Set();
+    leerHoja('Recurrentes').forEach(r => {
+      const o = String(r.owner || '').trim();
+      if (o && r.activa) ownersRecurrentes.add(o);
+    });
+    ownersRecurrentes.forEach(ownerFila => {
+      generarRecurrentesPendientes_(ownerFila, new Date());
+    });
   });
   return {
     sesion: { user: owner, rol: currentRol_() || ROLES.BASICO },
